@@ -15,6 +15,7 @@ A URL shortening service built entirely on AWS serverless services. It creates s
 9. Monitoring
 10. Cost management
 
+
 ## 1. Objectives and scope
 
 **Objectives**
@@ -31,9 +32,11 @@ A URL shortening service built entirely on AWS serverless services. It creates s
 - View total and daily click counts per link.
 - Receive an email when a link reaches its click threshold.
 
+**Out of scope for the first release:** custom domains, team accounts and visitor-level tracking.
+
 ## 2. Architecture
 
-![Architecture Diagram](/public/architecture-diagram_7e2b221b.png)
+![Architecture Diagram](/public/architecture-diagram.png)
 CloudFront is the single public entry point. The redirect path and the management path use separate functions, so each has its own permissions, limits and logs.
 
 ## 3. Infrastructure components

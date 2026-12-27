@@ -17,10 +17,10 @@ const INFRA_COMPONENTS = [
 ];
 
 const API_ROUTES = [
-  {method: 'POST', path: '/api/links', purpose: 'Create a short link (HTTP/HTTPS validated)', auth: 'Cognito in prod '},
-  {method: 'GET', path: '/api/links', purpose: 'List links via OwnerIndex GSI', auth: 'Cognito in prod '},
-  {method: 'GET', path: '/api/links/{code}/stats', purpose: 'View total and daily click statistics', auth: 'Cognito in prod '},
-  {method: 'DELETE', path: '/api/links/{code}', purpose: 'Delete a link and all DAY# records', auth: 'Cognito in prod '},
+  {method: 'POST', path: '/api/links', purpose: 'Create a short link (HTTP/HTTPS validated)', auth: 'Cognito in prod · Open in preview'},
+  {method: 'GET', path: '/api/links', purpose: 'List links via OwnerIndex GSI', auth: 'Cognito in prod · Open in preview'},
+  {method: 'GET', path: '/api/links/{code}/stats', purpose: 'View total and daily click statistics', auth: 'Cognito in prod · Open in preview'},
+  {method: 'DELETE', path: '/api/links/{code}', purpose: 'Delete a link and all DAY# records', auth: 'Cognito in prod · Open in preview'},
   {method: 'GET', path: '/r/{code}', purpose: 'Atomic increment + 302 redirect (404 if expired)', auth: 'Public'},
 ];
 
@@ -51,7 +51,7 @@ export const ArchitectureView: React.FC = () => {
 
         <div className="border border-slate-200 rounded-lg bg-slate-50 p-4 overflow-x-auto">
           <img
-            src="/architecture-diagram_7e2b221b.png"
+            src="/assets/aistudio/architecture-diagram_7e2b221b.png"
             alt="AWS Serverless URL Shortener Architecture Diagram showing CloudFront, S3 with OAC, Cognito, Redirect Lambda, Management Lambda, Cleanup Lambda, EventBridge Scheduler, DynamoDB, SNS, CloudWatch, and AWS Budgets"
             referrerPolicy="no-referrer"
             className="w-full max-w-5xl mx-auto h-auto rounded-md block"

@@ -1,5 +1,6 @@
 {
   "name": "LinkPulse — Serverless URL Shortener",
   "description": "AWS Serverless URL Shortener with Click Analytics, DynamoDB single-table architecture, interactive API test sandbox, and CloudFormation deployment templates.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

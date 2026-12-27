@@ -2,7 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {CloudFormationFile} from '../src/types.ts';
 
-const AWS_DIR = path.resolve(process.cwd(), 'aws');
+function resolveAwsDir(): string {
+  const moduleRelative = path.resolve(import.meta.dirname, '..', 'aws');
+  if (fs.existsSync(moduleRelative)) {
+    return moduleRelative;
+  }
+  return path.resolve(process.cwd(), 'aws');
+}
+
+const AWS_DIR = resolveAwsDir();
 
 function readAwsFile(relativePath: string): string {
   const fullPath = path.resolve(AWS_DIR, relativePath);
