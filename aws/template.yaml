@@ -1,0 +1,644 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Serverless URL Shortener with Click Analytics — CloudFront, S3 (OAC),
+  Lambda Function URLs, DynamoDB single-table, Cognito (admin-created owner),
+  EventBridge Scheduler, SNS alerts, CloudWatch alarms (14-day logs), and AWS Budgets.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: url-shortener
+    AllowedPattern: '^[a-z0-9-]+$'
+    Description: Prefix for named AWS resources (lowercase letters, numbers, hyphens).
+
+  OwnerEmail:
+    Type: String
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    Description: Email address for SNS click threshold alerts and AWS Budgets notifications.
+
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Monthly cost threshold in USD for the AWS Budgets alert.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [7, 14, 30, 60, 90]
+    Description: CloudWatch Logs retention period in days.
+
+  EnforceCognitoAuth:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enforce Cognito JWT verification in the Management Lambda (keep true in production).
+
+  CleanupScheduleExpression:
+    Type: String
+    Default: 'cron(0 2 * * ? *)'
+    Description: EventBridge Scheduler expression for daily expired-link cleanup (UTC).
+
+  DynamoReadCapacity:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 25
+    Description: Provisioned RCU for the table (free-tier friendly total <= 25 RCU across table + GSI).
+
+  DynamoWriteCapacity:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 25
+    Description: Provisioned WCU for the table (free-tier friendly total <= 25 WCU across table + GSI).
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. Amazon DynamoDB — Single-Table Design (LINK#<code> / META & DAY#<date>)
+  # ---------------------------------------------------------------------------
+  UrlShortenerTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    Properties:
+      TableName: !Sub '${ProjectName}-table'
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: !Ref DynamoReadCapacity
+        WriteCapacityUnits: !Ref DynamoWriteCapacity
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: Owner
+          AttributeType: S
+        - AttributeName: CreatedAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: OwnerIndex
+          KeySchema:
+            - AttributeName: Owner
+              KeyType: HASH
+            - AttributeName: CreatedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput:
+            ReadCapacityUnits: !Ref DynamoReadCapacity
+            WriteCapacityUnits: !Ref DynamoWriteCapacity
+      SSESpecification:
+        SSEEnabled: true
+
+  # ---------------------------------------------------------------------------
+  # 2. Amazon SNS — Click Threshold Alerts
+  # ---------------------------------------------------------------------------
+  ClickAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-click-alerts'
+      DisplayName: URL Shortener Click Alerts
+
+  ClickAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ClickAlertsTopic
+      Protocol: email
+      Endpoint: !Ref OwnerEmail
+
+  # ---------------------------------------------------------------------------
+  # 3. Amazon Cognito — Owner Sign-In (Self-Registration Disabled)
+  # ---------------------------------------------------------------------------
+  CognitoUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${ProjectName}-owners'
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          RequireUppercase: true
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  CognitoUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${ProjectName}-web-client'
+      UserPoolId: !Ref CognitoUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        IdToken: minutes
+        AccessToken: minutes
+        RefreshToken: days
+
+  # ---------------------------------------------------------------------------
+  # 4. Private S3 Bucket + CloudFront Origin Access Control (OAC)
+  # ---------------------------------------------------------------------------
+  DashboardBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-dashboard-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Suspended
+
+  CloudFrontOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${ProjectName}-oac'
+        Description: Restrict S3 dashboard access to CloudFront only
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # ---------------------------------------------------------------------------
+  # 5. Least-Privilege IAM Roles (One Separate Role Per Lambda)
+  # ---------------------------------------------------------------------------
+  ManagementLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-management-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ManagementLogsAndDynamo
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-management:*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !GetAtt UrlShortenerTable.Arn
+                  - !Sub '${UrlShortenerTable.Arn}/index/OwnerIndex'
+
+  RedirectLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-redirect-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RedirectLogsDynamoAndSns
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-redirect:*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt UrlShortenerTable.Arn
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref ClickAlertsTopic
+
+  CleanupLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-cleanup-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CleanupLogsAndDynamo
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-cleanup:*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:Scan
+                  - dynamodb:Query
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem
+                Resource: !GetAtt UrlShortenerTable.Arn
+
+  # ---------------------------------------------------------------------------
+  # 6. CloudWatch Log Groups (14-Day Retention)
+  # ---------------------------------------------------------------------------
+  ManagementLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-management'
+      RetentionInDays: !Ref LogRetentionDays
+
+  RedirectLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-redirect'
+      RetentionInDays: !Ref LogRetentionDays
+
+  CleanupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-cleanup'
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ---------------------------------------------------------------------------
+  # 7. AWS Lambda Functions (Management, Redirect, Cleanup)
+  #    deploy.sh uploads the full Python handlers from aws/lambdas/*.py
+  # ---------------------------------------------------------------------------
+  ManagementFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ManagementLogGroup
+    Properties:
+      FunctionName: !Sub '${ProjectName}-management'
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt ManagementLambdaRole.Arn
+      Timeout: 10
+      MemorySize: 256
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref UrlShortenerTable
+          OWNER_INDEX_NAME: OwnerIndex
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPool
+          COGNITO_CLIENT_ID: !Ref CognitoUserPoolClient
+          ENFORCE_COGNITO_AUTH: !Ref EnforceCognitoAuth
+          DEFAULT_OWNER: !Ref OwnerEmail
+      Code:
+        ZipFile: |
+          import json
+          def lambda_handler(event, context):
+              return {
+                  "statusCode": 200,
+                  "headers": {"Content-Type": "application/json"},
+                  "body": json.dumps({"status": "bootstrap", "message": "Upload aws/lambdas/management.py via deploy.sh"})
+              }
+
+  RedirectFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: RedirectLogGroup
+    Properties:
+      FunctionName: !Sub '${ProjectName}-redirect'
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt RedirectLambdaRole.Arn
+      Timeout: 5
+      MemorySize: 128
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref UrlShortenerTable
+          ALERT_TOPIC_ARN: !Ref ClickAlertsTopic
+      Code:
+        ZipFile: |
+          import json
+          def lambda_handler(event, context):
+              return {
+                  "statusCode": 404,
+                  "headers": {"Content-Type": "application/json"},
+                  "body": json.dumps({"error": "Upload aws/lambdas/redirect.py via deploy.sh"})
+              }
+
+  CleanupFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: CleanupLogGroup
+    Properties:
+      FunctionName: !Sub '${ProjectName}-cleanup'
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt CleanupLambdaRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref UrlShortenerTable
+      Code:
+        ZipFile: |
+          import json
+          def lambda_handler(event, context):
+              return {"status": "bootstrap", "message": "Upload aws/lambdas/cleanup.py via deploy.sh"}
+
+  # ---------------------------------------------------------------------------
+  # 8. Lambda Function URLs (Separate Endpoints for Management & Redirect)
+  # ---------------------------------------------------------------------------
+  ManagementFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt ManagementFunction.Arn
+      AuthType: NONE
+      Cors:
+        AllowOrigins: ['*']
+        AllowMethods: [GET, POST, DELETE]
+        AllowHeaders: [Authorization, Content-Type]
+
+  ManagementFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ManagementFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+  RedirectFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt RedirectFunction.Arn
+      AuthType: NONE
+
+  RedirectFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RedirectFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+  # ---------------------------------------------------------------------------
+  # 9. Amazon CloudFront — Single HTTPS Entry Point
+  # ---------------------------------------------------------------------------
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${ProjectName} single HTTPS entry point'
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_100
+        HttpVersion: http2and3
+        Origins:
+          - Id: DashboardS3Origin
+            DomainName: !GetAtt DashboardBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Id: ManagementUrlOrigin
+            DomainName: !Select [2, !Split ['/', !GetAtt ManagementFunctionUrl.FunctionUrl]]
+            CustomOriginConfig:
+              HTTPSPort: 443
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+          - Id: RedirectUrlOrigin
+            DomainName: !Select [2, !Split ['/', !GetAtt RedirectFunctionUrl.FunctionUrl]]
+            CustomOriginConfig:
+              HTTPSPort: 443
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+        DefaultCacheBehavior:
+          TargetOriginId: DashboardS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # AWS Managed CachingOptimized policy
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: ManagementUrlOrigin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            # AWS Managed CachingDisabled policy
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            # AWS Managed AllViewerExceptHostHeader policy
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+          - PathPattern: /r/*
+            TargetOriginId: RedirectUrlOrigin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            # AWS Managed CachingDisabled policy (every click must hit Redirect Lambda)
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+
+  DashboardBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DashboardBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontReadViaOAC
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${DashboardBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}'
+
+  # ---------------------------------------------------------------------------
+  # 10. Amazon EventBridge Scheduler — Daily Expired Link Cleanup
+  # ---------------------------------------------------------------------------
+  SchedulerInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-scheduler-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeCleanupLambda
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt CleanupFunction.Arn
+
+  DailyCleanupSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${ProjectName}-daily-cleanup'
+      Description: Deletes expired short links and associated DAY# statistics daily.
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      ScheduleExpression: !Ref CleanupScheduleExpression
+      ScheduleExpressionTimezone: UTC
+      Target:
+        Arn: !GetAtt CleanupFunction.Arn
+        RoleArn: !GetAtt SchedulerInvokeRole.Arn
+
+  # ---------------------------------------------------------------------------
+  # 11. Amazon CloudWatch Alarms — Lambda Errors & DynamoDB Throttling
+  # ---------------------------------------------------------------------------
+  ManagementErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-management-errors'
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ManagementFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref ClickAlertsTopic]
+      TreatMissingData: notBreaching
+
+  RedirectErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-redirect-errors'
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref RedirectFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref ClickAlertsTopic]
+      TreatMissingData: notBreaching
+
+  DynamoWriteThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-dynamodb-write-throttle'
+      Namespace: AWS/DynamoDB
+      MetricName: WriteThrottleEvents
+      Dimensions:
+        - Name: TableName
+          Value: !Ref UrlShortenerTable
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref ClickAlertsTopic]
+      TreatMissingData: notBreaching
+
+  # ---------------------------------------------------------------------------
+  # 12. AWS Budgets — Monthly Cost Alert
+  # ---------------------------------------------------------------------------
+  MonthlyCostBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub '${ProjectName}-monthly-budget'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref OwnerEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref OwnerEmail
+
+Outputs:
+  SiteUrl:
+    Description: Public HTTPS entry point via CloudFront
+    Value: !Sub 'https://${CloudFrontDistribution.DomainName}'
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID (for cache invalidation)
+    Value: !Ref CloudFrontDistribution
+  DashboardBucketName:
+    Description: Private S3 bucket hosting the built React dashboard
+    Value: !Ref DashboardBucket
+  DynamoTableName:
+    Description: Single-table DynamoDB name
+    Value: !Ref UrlShortenerTable
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID (owner sign-in, self-registration disabled)
+    Value: !Ref CognitoUserPool
+  CognitoUserPoolClientId:
+    Description: Cognito App Client ID
+    Value: !Ref CognitoUserPoolClient
+  ManagementFunctionName:
+    Value: !Ref ManagementFunction
+  ManagementFunctionUrl:
+    Value: !GetAtt ManagementFunctionUrl.FunctionUrl
+  RedirectFunctionName:
+    Value: !Ref RedirectFunction
+  RedirectFunctionUrl:
+    Value: !GetAtt RedirectFunctionUrl.FunctionUrl
+  CleanupFunctionName:
+    Value: !Ref CleanupFunction
+  ClickAlertsTopicArn:
+    Value: !Ref ClickAlertsTopic
